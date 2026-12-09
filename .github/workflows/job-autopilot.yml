@@ -17,6 +17,12 @@ name: job-autopilot
 # later ones stop once they see today's files went out. Nothing is scraped
 # before 5:00 PM. The repo is public, so runner time is free.
 #
+# Retry: GitHub sometimes stops jobs partway with an "internal error" (on Dec 8,
+# 2026 both scrape jobs were cut off at 6:04 PM, 64 minutes in). When a scrape
+# job does not succeed, the retry job at the end asks for one fresh manual run
+# of just the track(s) that did not finish, so the files arrive about an hour
+# late instead of not at all. A retry run never retries again.
+#
 # Required repo secrets (Settings > Secrets and variables > Actions):
 #   GEMINI_API_KEY, OPENROUTER_API_KEY, MISTRAL_API_KEY   - at least one
 #   RESUME_AI_B64, RESUME_IE_B64                          - base64 of each resume PDF
@@ -41,6 +47,10 @@ on:
         type: choice
         options: [both, ai, ie]
         default: both
+      retry:
+        description: "Set by the retry job when it re-runs a failed scrape (a retry never retries again)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -189,3 +199,32 @@ jobs:
           path: out/${{ matrix.track }}/jobs.xlsx
           if-no-files-found: warn
           retention-days: 30
+
+  # Named "retry", not "run (...)", so the gate and the 5 PM Worker never count
+  # it when they check whether today's files went out.
+  retry:
+    needs: [gate, run]
+    if: always() && needs.gate.outputs.run == 'yes' && needs.run.result != 'success' && github.event.inputs.retry != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+    steps:
+      - name: Start one retry run for the track(s) that did not finish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          # This attempt's scrape jobs that did not succeed, as track names ("ai", "ie").
+          failed="$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.name | startswith("run (")) | select(.conclusion != "success") | .name | ltrimstr("run (") | rtrimstr(")")] | join(" ")')"
+          case "$failed" in
+            "") echo "Every track finished, so there is nothing to retry."; exit 0 ;;
+            ai|ie) track="$failed" ;;
+            *) track=both ;;
+          esac
+          echo "Did not finish: $failed. Asking for one retry run with track=$track."
+          # A workflow_dispatch from GITHUB_TOKEN does start a run (GitHub's one exception).
+          gh workflow run job-autopilot.yml --repo "$REPO" --ref main -f track="$track" -f retry=true
