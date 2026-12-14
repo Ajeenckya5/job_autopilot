@@ -144,6 +144,15 @@ jobs:
         id: gate
         run: |
           want="${{ github.event.inputs.track || 'both' }}"
+          # Pause (asked for Dec 14, 2026): the AI track is off through Dec 31, 2026
+          # and resumes on its own on Jan 1, 2027 (Chicago date). The Industrial
+          # track is not affected. A manual run that picks track=ai still runs.
+          if [ "${{ matrix.track }}" = "ai" ] && [ "$want" != "ai" ] \
+             && [[ "$(TZ=America/Chicago date +%F)" < "2027-01-01" ]]; then
+            echo "run=no" >> "$GITHUB_OUTPUT"
+            echo "Skipping: the AI track is paused until Jan 1, 2027."
+            exit 0
+          fi
           if [ "$want" = "both" ] || [ "$want" = "${{ matrix.track }}" ]; then
             echo "run=yes" >> "$GITHUB_OUTPUT"
           else
