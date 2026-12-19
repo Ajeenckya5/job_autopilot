@@ -1655,6 +1655,9 @@ class DB:
             self.conn.execute("ALTER TABLE jobs ADD COLUMN fit_summary TEXT DEFAULT ''")
         if "run_tag" not in jobs_cols:
             self.conn.execute("ALTER TABLE jobs ADD COLUMN run_tag TEXT DEFAULT ''")
+        for extra in ("apply_url", "company_site"):
+            if extra not in jobs_cols:
+                self.conn.execute(f"ALTER TABLE jobs ADD COLUMN {extra} TEXT DEFAULT ''")
         company_cols = {
             row["name"]
             for row in self.conn.execute("PRAGMA table_info(companies)").fetchall()
@@ -1677,8 +1680,9 @@ class DB:
         self.conn.execute(
             """INSERT OR IGNORE INTO jobs
                (id, source, url, title, company, location, description, posted_at,
-                match_score, skip_reason, fit_summary, first_seen, status, run_tag)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                match_score, skip_reason, fit_summary, first_seen, status, run_tag,
+                apply_url, company_site)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (job["id"], job["source"], job["url"], job.get("title", ""),
              job.get("company", ""), job.get("location", ""),
              (job.get("description") or "")[:8000],
@@ -1686,7 +1690,8 @@ class DB:
              job.get("skip_reason", ""),
              job.get("fit_summary", "") or "",
              datetime.now(timezone.utc).isoformat(), "new",
-             self._run_tag),
+             self._run_tag,
+             job.get("apply_url", "") or "", job.get("company_site", "") or ""),
         )
         self.conn.commit()
 
@@ -1702,6 +1707,9 @@ class DB:
         if not self.seen(job["id"]):
             self.insert_job(job)
             return
+        for extra in ("apply_url", "company_site"):
+            if job.get(extra):
+                self.conn.execute(f"UPDATE jobs SET {extra}=? WHERE id=?", (job[extra], job["id"]))
         self.conn.execute(
             """UPDATE jobs
                SET match_score=?, description=?, fit_summary=?, status='new', skip_reason='',
@@ -2076,6 +2084,8 @@ class DB:
                 r.get("recruiter", ""),
                 r.get("notes", ""),
                 fb,
+                r.get("apply_url", "") or "",
+                r.get("company_site", "") or "",
             ]
             for c, val in enumerate(values, 1):
                 cell = ws.cell(row=row_num, column=c, value=val or "")
@@ -2085,7 +2095,7 @@ class DB:
                 else:
                     cell.fill      = fill
                     cell.alignment = TOP
-                if c == 10 and val:
+                if c in (10, 18, 19) and val:
                     cell.hyperlink = val
                     cell.font = Font(color="FF0563C1", underline="single")
 
@@ -2117,8 +2127,9 @@ class DB:
             "Source", "Posted At", "Found At", "Apply URL",
             "Reason / Mail Note", "Sent To", "Applied At", "Method", "Recruiter", "Notes",
             "Feedback ▸ staffing | ok | irrelevant | relevant",
+            "Employer Link", "Employer Website",
         ]
-        JOB_WIDTHS = [16, 10, 60, 36, 28, 22, 10, 20, 20, 50, 42, 36, 20, 22, 22, 40, 28]
+        JOB_WIDTHS = [16, 10, 60, 36, 28, 22, 10, 20, 20, 50, 42, 36, 20, 22, 22, 40, 28, 50, 34]
 
         # ── latest-run-only mode: single sheet, fresh every run ───────────────
         if latest_run_only:
@@ -2133,7 +2144,7 @@ class DB:
                         j.id, j.status, j.match_score, j.fit_summary, j.title, j.company,
                         j.location, j.source, j.posted_at, j.first_seen, j.url, j.skip_reason,
                         a.sent_to, a.sent_at, a.subject AS method, a.recruiter, a.notes,
-                        j.run_tag
+                        j.run_tag, j.apply_url, j.company_site
                     FROM jobs j
                     LEFT JOIN applications a ON a.job_id = j.id
                     WHERE j.run_tag = ?
@@ -2166,7 +2177,7 @@ class DB:
                 j.source, j.posted_at, j.first_seen, j.url, j.skip_reason,
                 a.sent_to, a.sent_at, a.subject AS method, a.recruiter, a.notes,
                 substr(j.first_seen, 1, 10) AS found_date,
-                j.run_tag
+                j.run_tag, j.apply_url, j.company_site
             FROM jobs j
             LEFT JOIN applications a ON a.job_id = j.id
             ORDER BY j.first_seen DESC, j.match_score DESC

@@ -12,7 +12,8 @@ import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
-from urllib.parse import parse_qsl, quote_plus, urlencode, urljoin, urlparse, urlunparse
+from html import unescape
+from urllib.parse import parse_qs, parse_qsl, quote_plus, urlencode, urljoin, urlparse, urlunparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -337,6 +338,52 @@ def _relative_to_iso(s: str) -> str:
     return s
 
 
+# ---------- The employer's own link ----------
+
+def _clean_link(url: object, boards: tuple[str, ...]) -> str:
+    """An ordinary web address that leaves the job board, or ''."""
+    u = unescape(str(url or "")).strip()
+    if not re.match(r"https?://[\w-]+(?:\.[\w-]+)+(?:[/?#]\S*)?$", u) or len(u) > 1500:
+        return ""
+    host = urlparse(u).hostname or ""
+    return "" if any(host == b or host.endswith("." + b) for b in boards) else u
+
+
+def linkedin_employer_link(html: str) -> str:
+    """Where the Apply button on a public LinkedIn job page leads, when that is
+    the employer's site. '' for Easy Apply. Reads only the page it is given."""
+    soup = BeautifulSoup(html or "", "lxml")
+    found = [str(n.decode_contents()) for n in soup.select("code#applyUrl")]
+    found += [a.get("href") or "" for a in soup.select("a[data-tracking-control-name*='apply-link-offsite']")]
+    for raw in found:
+        text = unescape(raw).replace("\\u0026", "&").replace("\\/", "/")
+        m = re.search(r"https?://[^\s\"'<>]+", text)
+        if not m:
+            continue
+        target = (parse_qs(urlparse(m.group(0)).query).get("url") or [m.group(0)])[0]
+        link = _clean_link(target, ("linkedin.com", "lnkd.in"))
+        if link:
+            return link
+    return ""
+
+
+_ASIDE = ("jobright.ai", "linkedin.com", "crunchbase.com", "glassdoor.com", "twitter.com", "x.com", "facebook.com", "instagram.com", "youtube.com", "indeed.com")
+
+
+def jobright_links(job: dict, company: dict) -> tuple[str, str]:
+    """(link to the employer's posting, the employer's website) when Jobright's
+    search result carries them. The names are matched loosely because they change."""
+    def pick(d: dict, want: str, never: str) -> str:
+        for k, v in d.items():
+            if isinstance(v, str) and re.search(want, k, re.I) and not re.search(never, k, re.I):
+                link = _clean_link(v, _ASIDE)
+                if link:
+                    return link
+        return ""
+    return (pick(job, r"apply.*(?:url|link)|(?:original|source|external|job|posting).*(?:url|link)", r"logo|image|icon|avatar|share|linkedin"),
+            pick(company, r"(?:company|web|site|home).*(?:url|link|site)|^url$|website", r"logo|image|icon|avatar|linkedin|crunchbase|twitter|facebook|glassdoor|career"))
+
+
 def enrich_job_details(job: dict) -> dict:
     """Fetch the full job description for LinkedIn/Indeed rows."""
     desc = job.get("description") or ""
@@ -371,6 +418,7 @@ def _linkedin_detail_text(job: dict) -> str:
             f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{jid}",
             timeout=20,
         )
+        job["apply_url"] = linkedin_employer_link(html) or job.get("apply_url") or ""
         soup = BeautifulSoup(html, "lxml")
         node = soup.select_one(".show-more-less-html__markup")
         if node:
@@ -387,6 +435,7 @@ def _linkedin_detail_text(job: dict) -> str:
         return ""
     try:
         html = _playwright_get(job_url, timeout=25)
+        job["apply_url"] = linkedin_employer_link(html) or job.get("apply_url") or ""
         soup = BeautifulSoup(html, "lxml")
         node = soup.select_one(
             ".show-more-less-html__markup, "
@@ -931,6 +980,7 @@ class IndeedSource:
 # ---------- Jobright AI (public visitor API + Next.js fallback) ----------
 
 class JobrightSource:
+    fields_shown = False
     name = "jobright"
     PAGE_SIZE = 20
 
@@ -1042,6 +1092,10 @@ class JobrightSource:
     def _items_to_jobs(self, jobs: list[dict], location: str,
                        max_age_hours: int) -> list[dict]:
         out: list[dict] = []
+        if jobs and not JobrightSource.fields_shown:   # which fields carry web addresses, so a renamed one is easy to spot in the log
+            JobrightSource.fields_shown = True
+            first = {**(jobs[0].get("jobResult") or {}), **(jobs[0].get("companyResult") or {})}
+            log.info("jobright fields with links: %s", sorted(k for k, v in first.items() if isinstance(v, str) and v.startswith("http")))
         for item in jobs:
             jr = item.get("jobResult") or {}
             cr = item.get("companyResult") or {}
@@ -1089,6 +1143,7 @@ class JobrightSource:
             ]
             description = " ".join(b for b in desc_bits if b)
 
+            links = jobright_links(jr, cr)
             job_title_raw = jr.get("jobTitle") or ""
             reposted = bool(
                 jr.get("repost")
@@ -1100,6 +1155,8 @@ class JobrightSource:
                 "id": f"jobright:{jid}",
                 "source": "jobright",
                 "url": f"https://jobright.ai/jobs/info/{jid}",
+                "apply_url": links[0],
+                "company_site": links[1],
                 "title": job_title_raw,
                 "company": cr.get("companyName") or "",
                 "location": jr.get("jobLocation") or location,

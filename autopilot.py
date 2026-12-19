@@ -532,6 +532,9 @@ def _collect_new_jobs(
             new_count += 1
     log.info("%d new jobs queued (%d senior titles filtered, %d low resume-match filtered)",
              new_count, blocked_count, low_match_count)
+    for source, total, linked in db.conn.execute(
+            "SELECT source, COUNT(*), SUM(COALESCE(apply_url,'') != '') FROM jobs WHERE run_tag=? AND run_tag != '' AND status != 'skipped' GROUP BY source", (db._run_tag,)):
+        log.info("employer links: %s has %d of %d", source, linked or 0, total)
     return new_count, blocked_count, low_match_count
 
 
