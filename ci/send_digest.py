@@ -14,6 +14,7 @@ import datetime
 import html
 import os
 import pathlib
+import re
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
@@ -23,14 +24,17 @@ import core  # noqa: E402
 def load_jobs(xlsx: pathlib.Path) -> list[dict]:
     import openpyxl
     wb = openpyxl.load_workbook(xlsx, read_only=True, data_only=True)
-    # The per-date jobs sheet is the widest one; "Summary" is a small side sheet.
-    ws = max(wb.worksheets, key=lambda w: (w.max_row or 0) * (w.max_column or 0))
-    rows = ws.iter_rows(values_only=True)
-    try:
-        hdr = [str(h) if h is not None else "" for h in next(rows)]
-    except StopIteration:
-        return []
-    return [dict(zip(hdr, r)) for r in rows]
+    # One jobs sheet per UTC date, plus a small "Summary" sheet. The 5 PM Chicago
+    # run crosses midnight UTC, so one run's jobs are usually split over two sheets.
+    jobs: list[dict] = []
+    for ws in wb.worksheets:
+        rows = ws.iter_rows(values_only=True)
+        hdr = [str(h) if h is not None else "" for h in next(rows, ())]
+        if any("score" in h.lower() for h in hdr) and any("title" in h.lower() for h in hdr):
+            jobs += [dict(zip(hdr, r)) for r in rows]
+    # Only this run's rows, when the workbook marks them.
+    this_run = [j for j in jobs if "new run" in str(pick(j, "status") or "").lower()]
+    return this_run or jobs
 
 
 def pick(d: dict, *needles: str):
@@ -42,11 +46,9 @@ def pick(d: dict, *needles: str):
 
 
 def score_of(job: dict) -> int:
-    v = pick(job, "score")
-    try:
-        return int(float(v))
-    except (TypeError, ValueError):
-        return -1
+    """The score as a number. The workbook writes it as "95/100"."""
+    m = re.match(r"\s*(\d+(?:\.\d+)?)", str(pick(job, "score") or ""))
+    return int(float(m.group(1))) if m else -1
 
 
 def build_html(label: str, jobs: list[dict], shown: list[dict], stamp: str) -> str:
