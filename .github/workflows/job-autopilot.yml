@@ -135,6 +135,9 @@ jobs:
     if: needs.gate.outputs.run == 'yes'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read   # to download the repost memory and past workbooks
     strategy:
       fail-fast: false
       matrix:
@@ -186,6 +189,16 @@ jobs:
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
         run: python ci/build_config.py ${{ matrix.track }}
 
+      # What earlier nights already found, so nothing comes back as "new". Fails
+      # the job when it can't be loaded, and the retry job then starts a fresh
+      # run. A retry run goes on without it and says so in the email.
+      - name: Load the repost memory
+        if: steps.gate.outputs.run == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: python ci/repost_memory.py out/${{ matrix.track }} ${{ github.event.inputs.retry == 'true' && '--go-on-without' || '' }}
+
       - name: Scrape and score
         if: steps.gate.outputs.run == 'yes'
         run: python autopilot.py --config config_${{ matrix.track }}.yaml run
@@ -208,6 +221,17 @@ jobs:
           path: out/${{ matrix.track }}/jobs.xlsx
           if-no-files-found: warn
           retention-days: 30
+
+      # Only after the email went out: jobs you never received must not count as
+      # already found. Holds hashes and dates only, no company or job names.
+      - name: Save the repost memory
+        if: steps.gate.outputs.run == 'yes' && hashFiles(format('out/{0}/jobs.xlsx', matrix.track)) != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: repost-memory-${{ matrix.track }}
+          path: out/${{ matrix.track }}/repost_memory.json.gz
+          if-no-files-found: warn
+          retention-days: 90
 
   # Named "retry", not "run (...)", so the gate and the 5 PM Worker never count
   # it when they check whether today's files went out.

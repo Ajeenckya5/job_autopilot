@@ -34,6 +34,20 @@ jobs:
         env:
           CI: "true"
 
+  scraper:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install
+        run: pip install -r requirements.txt pytest
+      - name: Scraper tests
+        run: python -m pytest -q ci
+
   worker:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
