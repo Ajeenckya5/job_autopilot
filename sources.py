@@ -18,6 +18,8 @@ from urllib.parse import parse_qs, parse_qsl, quote_plus, urlencode, urljoin, ur
 import requests
 from bs4 import BeautifulSoup
 
+from reposts import EMPLOYER_LAG_DAYS, REPOST_RE, parse_time
+
 log = logging.getLogger("autopilot.sources")
 
 # When SIGALRM fires mid-Playwright-operation, sync_playwright's context manager
@@ -66,16 +68,6 @@ DEFAULT_SOURCE_LIMITS = {
     # Max YC "currently hiring" companies surfaced per role (company-level leads).
     "yc_companies_per_role": 10,
 }
-
-# Repost detection — applied across all sources before jobs enter the DB.
-_REPOST_RE = re.compile(
-    r'\bre[-\s]?post(?:ed|ing|s)?\b'
-    r'|\bpreviously\s+(?:posted|listed|advertised)\b'
-    r'|\bposting\s+again\b'
-    r'|\bopen\s+again\b'
-    r'|\bstill\s+(?:hiring|accepting|open)\b.{0,60}?\b(?:posting|position|role)\b',
-    re.IGNORECASE,
-)
 
 
 def _limit_int(limits: dict | None, key: str, default: int, minimum: int = 0) -> int:
@@ -367,6 +359,20 @@ def linkedin_employer_link(html: str) -> str:
     return ""
 
 
+def linkedin_repost(html: str) -> str:
+    """What a LinkedIn job page says about being listed before, or ''. The page
+    can say "Reposted 2 days ago", and its structured data can keep the first date."""
+    soup = BeautifulSoup(html or "", "lxml")
+    for tag in soup.select("[class*='posted-time-ago']"):   # the job's own line, not the "similar jobs" cards
+        if "repost" in tag.get_text(" ", strip=True).lower():
+            return "reposted job: LinkedIn's page says Reposted"
+    m = re.search(r'"datePosted"\s*:\s*"([^"]+)"', html or "")
+    first = parse_time(m.group(1)) if m else None
+    if first and datetime.now(timezone.utc) - first > timedelta(days=EMPLOYER_LAG_DAYS + 1):
+        return f"reposted job: on LinkedIn since {first.date()}"
+    return ""
+
+
 _ASIDE = ("jobright.ai", "linkedin.com", "crunchbase.com", "glassdoor.com", "twitter.com", "x.com", "facebook.com", "instagram.com", "youtube.com", "indeed.com")
 
 
@@ -419,6 +425,7 @@ def _linkedin_detail_text(job: dict) -> str:
             timeout=20,
         )
         job["apply_url"] = linkedin_employer_link(html) or job.get("apply_url") or ""
+        job["reposted"] = job.get("reposted") or linkedin_repost(html)
         soup = BeautifulSoup(html, "lxml")
         node = soup.select_one(".show-more-less-html__markup")
         if node:
@@ -436,6 +443,7 @@ def _linkedin_detail_text(job: dict) -> str:
     try:
         html = _playwright_get(job_url, timeout=25)
         job["apply_url"] = linkedin_employer_link(html) or job.get("apply_url") or ""
+        job["reposted"] = job.get("reposted") or linkedin_repost(html)
         soup = BeautifulSoup(html, "lxml")
         node = soup.select_one(
             ".show-more-less-html__markup, "
@@ -848,8 +856,8 @@ class IndeedSource:
                         pass
 
                 reposted = bool(
-                    _REPOST_RE.search(raw_title)
-                    or _REPOST_RE.search(desc_text)
+                    REPOST_RE.search(raw_title)
+                    or REPOST_RE.search(desc_text)
                 )
                 page_jobs.append({
                     "id": f"indeed:{jk}",
@@ -1096,6 +1104,8 @@ class JobrightSource:
             JobrightSource.fields_shown = True
             first = {**(jobs[0].get("jobResult") or {}), **(jobs[0].get("companyResult") or {})}
             log.info("jobright fields with links: %s", sorted(k for k, v in first.items() if isinstance(v, str) and v.startswith("http")))
+            if not any("is_repost" in ((i.get("jobNotes") or {}).get("notesMap") or {}) for i in jobs):
+                log.warning("jobright: no is_repost note in the results, so it was renamed or dropped; reposts now rest on the other checks")
         for item in jobs:
             jr = item.get("jobResult") or {}
             cr = item.get("companyResult") or {}
@@ -1146,10 +1156,11 @@ class JobrightSource:
             links = jobright_links(jr, cr)
             job_title_raw = jr.get("jobTitle") or ""
             reposted = bool(
-                jr.get("repost")
+                str(notes.get("is_repost") or "0").lower() not in ("0", "false")
+                or jr.get("repost")
                 or jr.get("isRepost")
-                or _REPOST_RE.search(job_title_raw)
-                or _REPOST_RE.search(description)
+                or REPOST_RE.search(job_title_raw)
+                or REPOST_RE.search(description)
             )
             out.append({
                 "id": f"jobright:{jid}",
@@ -1157,6 +1168,7 @@ class JobrightSource:
                 "url": f"https://jobright.ai/jobs/info/{jid}",
                 "apply_url": links[0],
                 "company_site": links[1],
+                "linkedin_id": str(notes.get("linkedin_job_id") or ""),   # LinkedIn's number when Jobright found the job there
                 "title": job_title_raw,
                 "company": cr.get("companyName") or "",
                 "location": jr.get("jobLocation") or location,
@@ -1303,7 +1315,7 @@ class GlassdoorSource:
             posted_iso = (now - timedelta(days=age)).replace(
                 hour=0, minute=0, second=0, microsecond=0
             ).isoformat()
-            reposted = bool(_REPOST_RE.search(title))
+            reposted = bool(REPOST_RE.search(title))
             out.append({
                 "id": f"glassdoor:{jid}",
                 "source": "glassdoor",
@@ -1653,9 +1665,10 @@ class YCombinatorSource:
     """
     name = "ycombinator"
 
-    def __init__(self, per_role_limit: int = 10, us_only: bool = True):
+    def __init__(self, per_role_limit: int = 10, us_only: bool = True, returned_before=None):
         self.per_role_limit = per_role_limit
         self.us_only = us_only
+        self.returned_before = returned_before or (lambda job: False)
 
     @staticmethod
     def _is_us(company: dict) -> bool:
@@ -1705,7 +1718,9 @@ class YCombinatorSource:
         # Strongest keyword matches first; cap per role.
         scored.sort(key=lambda x: (x[0], x[1].get("team_size") or 0), reverse=True)
         out: list[dict] = []
-        for _, c in scored[: self.per_role_limit]:
+        for _, c in scored:
+            if len(out) >= self.per_role_limit:
+                break
             name = (c.get("name") or "").strip()
             slug = (c.get("slug") or "").strip()
             yc_url = (c.get("url") or "").strip()
@@ -1732,7 +1747,7 @@ class YCombinatorSource:
                 f"This Y Combinator company ({batch or 'YC'}) is currently hiring — "
                 f"click to view open roles."
             ).strip()
-            out.append({
+            lead = {
                 "id": f"yc:{slug or c.get('id') or name.lower().replace(' ', '-')}",
                 "source": "ycombinator",
                 "url": apply_url,
@@ -1742,7 +1757,9 @@ class YCombinatorSource:
                 "description": desc[:6000],
                 "posted_at": "",  # company-level; not subject to the freshness window
                 "yc_batch": batch,
-            })
+            }
+            if not self.returned_before(lead):
+                out.append(lead)
         log.info("ycombinator: %d companies for %r", len(out), keywords)
         return out
 
@@ -2058,7 +2075,7 @@ class CompanyCareersSource:
                 "company": company_name,
                 "location": loc,
                 "description": desc,
-                "posted_at": j.get("updated_at") or "",
+                "posted_at": j.get("first_published") or j.get("updated_at") or "",   # updated_at moves with every edit
             })
         return self._filter(out, keyword_groups)
 
@@ -2309,7 +2326,8 @@ class BoardApiSource:
 
 
 def _configured_sources(source_limits: dict | None = None,
-                        scraper_apis: list | None = None):
+                        scraper_apis: list | None = None,
+                        returned_before=None):
     sources = [
         LinkedInSource(
             max_jobs=_limit_int(
@@ -2335,7 +2353,8 @@ def _configured_sources(source_limits: dict | None = None,
             per_role_limit=_limit_int(
                 source_limits, "yc_companies_per_role",
                 DEFAULT_SOURCE_LIMITS["yc_companies_per_role"], 0
-            )
+            ),
+            returned_before=returned_before,
         ),
     ]
     for spec in scraper_apis or []:
@@ -2353,9 +2372,12 @@ def _configured_sources(source_limits: dict | None = None,
 def search_all(roles: list[dict], max_age_hours: int,
                source_limits: dict | None = None,
                drop_undated: bool = False,
-               scraper_apis: list | None = None) -> list[dict]:
+               scraper_apis: list | None = None,
+               returned_before=None) -> list[dict]:
+    """returned_before(job) tells a source that has no post dates (Y Combinator)
+    which entries an earlier run already returned, so it can offer the next ones."""
     by_id: dict[str, dict] = {}
-    all_sources = _configured_sources(source_limits, scraper_apis)
+    all_sources = _configured_sources(source_limits, scraper_apis, returned_before)
     for role in roles:
         kw, loc = role.get("keywords", ""), role.get("location", "")
         kw_terms = [t for t in kw.lower().split() if len(t) > 2]
@@ -2370,9 +2392,8 @@ def search_all(roles: list[dict], max_age_hours: int,
                 log.warning("%s.search failed: %s", src.name, e)
                 jobs = []
             for j in jobs:
-                if j.get("reposted"):
-                    log.debug("skipping reposted job: %s @ %s", j.get("title"), j.get("company"))
-                    continue
+                # Reposts stay in here on purpose: autopilot.py drops them together
+                # with their copies on the other channels, and remembers them.
                 blob = (j.get("title", "") + " " + j.get("description", "")
                         + " " + j.get("company", "")).lower()
                 if kw_terms and not any(t in blob for t in kw_terms):

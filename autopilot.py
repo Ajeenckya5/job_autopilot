@@ -34,21 +34,14 @@ import re
 import shutil
 import sys
 import time
+from collections import Counter
 from pathlib import Path
-
-_REPOST_RE = re.compile(
-    r'\bre[-\s]?post(?:ed|ing|s)?\b'
-    r'|\bpreviously\s+(?:posted|listed|advertised)\b'
-    r'|\bposting\s+again\b'
-    r'|\bopen\s+again\b'
-    r'|\bstill\s+(?:hiring|accepting|open)\b.{0,60}?\b(?:posting|position|role)\b',
-    re.IGNORECASE,
-)
 
 import schedule
 
 import core
 import mail_tracker
+import reposts
 import sources
 
 log = logging.getLogger("autopilot")
@@ -278,11 +271,21 @@ def _collect_new_jobs(
     role_kws = [r.get("keywords", "") for r in cfg.roles]
     source_limits = cfg.raw.get("source_limits", {}) or {}
 
+    memory_path = cfg.output_dir / reposts.MEMORY_FILE
+    memory = reposts.Memory.load(memory_path)
+    if not memory.seen:   # first run with a repost check: what this database already found counts
+        for row in db.conn.execute("SELECT * FROM jobs").fetchall():
+            if day := reposts.chicago_day(row["first_seen"]):
+                memory.add([dict(row)], day)
+    watch = reposts.Watch(memory, HERE / "feeds")
+    log.info("repost check: %d things remembered from earlier runs", len(memory.seen))
+
     _strict = bool(cfg.behavior.get("strict_freshness", False))
     fresh = sources.search_all(
         cfg.roles, cfg.behavior.get("max_age_hours", 24), source_limits,
         drop_undated=_strict,
         scraper_apis=cfg.raw.get("scraper_apis") or [],
+        returned_before=watch.returned_before,
     )
     log.info("found %d jobs from sources (strict_freshness=%s)", len(fresh), _strict)
 
@@ -302,11 +305,23 @@ def _collect_new_jobs(
     elif _skip_careers_scan:
         log.info("skip_company_careers_scan=true — skipping company website scraping")
 
+    # Reposts go first, before duplicates are merged, so that a repost flagged on
+    # one channel also takes its copies on the other channels with it.
+    found = fresh
+    fresh, again = watch.split(found)
+    for j in again:
+        if not db.seen(j["id"]):   # a job already in this database keeps its status
+            db.insert_job({**j, "match_score": 0})
+            db.mark(j["id"], "skipped", j["reposted"])
+    kinds = Counter(re.sub(r"[\d-]{10}", "<date>", j["reposted"].split(" (")[0]).split(' "')[0] for j in again)
+    log.info("repost check: %d of %d jobs dropped: %s", len(again), len(found),
+             "; ".join(f"{n} {k.removeprefix(reposts.REASON + ': ')}" for k, n in kinds.most_common()) or "none")
+
     # Cross-source dedup: same (company, normalized_title) from different sources
     # keeps the best apply-link source, while borrowing the longest description.
     _seen_co_title: dict[tuple, dict] = {}
     for j in fresh:
-        co = re.sub(r'\s+', ' ', (j.get("company") or "").strip().lower())
+        co = reposts.company_key(j.get("company"))
         t  = core.normalize_title(j.get("title") or "")
         key = (co, t)
         if key not in _seen_co_title:
@@ -331,7 +346,8 @@ def _collect_new_jobs(
     max_years = core.configured_max_years(cfg.filters)
     auto_watch = cfg.behavior.get("auto_watch_companies", True)
     new_count = 0
-    blocked_count = 0
+    looked_up: list[dict] = []   # rows with their full page read, for the repost memory
+    blocked_count = len(again)
     low_match_count = 0
     for j in fresh:
         jid = j["id"]
@@ -356,12 +372,6 @@ def _collect_new_jobs(
         if core.title_is_blocked(j.get("title", ""), blocklist):
             blocked_count += 1
             _mark_skipped(f"title blocked by filter: {j.get('title', '')[:160]}")
-            continue
-
-        _repost_text = (j.get("title", "") + " " + (j.get("description") or "")[:1000])
-        if j.get("reposted") or _REPOST_RE.search(_repost_text):
-            blocked_count += 1
-            _mark_skipped("reposted job")
             continue
 
         # Skip Jobright-branded jobs that appear on LinkedIn — they are job-board
@@ -444,6 +454,14 @@ def _collect_new_jobs(
         # LinkedIn already passed the LLM title gate above, so enrich unconditionally.
         if _needs_enrich and (j.get("source") == "linkedin" or score >= _enrich_threshold):
             enriched = sources.enrich_job_details(j)
+            # The full page can show what the search card did not: "Reposted",
+            # the employer's own link, or a text seen before under another title.
+            looked_up.append(enriched)
+            _again = watch.why(enriched)
+            if _again:
+                blocked_count += 1
+                _mark_skipped(_again)
+                continue
             if (enriched.get("description") or "") != (j.get("description") or ""):
                 j = enriched
                 # Re-run staffing filter — title-only rows had no description to
@@ -530,6 +548,9 @@ def _collect_new_jobs(
         db.queue_or_refresh_job(j)
         if not was_seen:
             new_count += 1
+    memory.add(found, watch.today)   # everything found, kept or not
+    memory.add(looked_up, watch.today)
+    memory.save(memory_path, watch.today)
     log.info("%d new jobs queued (%d senior titles filtered, %d low resume-match filtered)",
              new_count, blocked_count, low_match_count)
     for source, total, linked in db.conn.execute(

@@ -224,6 +224,19 @@ Manually pre-watch a company before you've seen a job from them:
 python3 autopilot.py watch stripe.com Stripe
 ```
 
+## No reposts, on any channel
+
+`reposts.py` checks every job from every channel. A job is dropped, and listed as skipped with the reason, when:
+
+1. The channel marks it as reposted, or its text says so ("previous applicants need not apply").
+2. Its id is older than its post date. This is how LinkedIn reposts are caught, since the public page never says "Reposted".
+3. The employer first posted it more than 3 days ago.
+4. An earlier night already found it: same id, same employer link, or same company, title and city. This holds for 120 days after the last sighting.
+
+Proof on one channel drops the job on all of them. The same title in another city, at another level or on another shift counts as a different job.
+
+On GitHub, what earlier nights found travels between runs as the `repost-memory-*` artifacts (hashes and dates only). `ci/repost_memory.py` loads them, and rebuilds them from the last 30 days of workbooks when they are missing.
+
 ## Tuning
 
 | What | Where | Default |

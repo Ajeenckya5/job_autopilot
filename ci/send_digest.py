@@ -51,7 +51,11 @@ def score_of(job: dict) -> int:
     return int(float(m.group(1))) if m else -1
 
 
-def build_html(label: str, jobs: list[dict], shown: list[dict], stamp: str) -> str:
+def reposts_dropped(jobs: list[dict]) -> int:
+    return sum(str(pick(j, "reason") or "").startswith("reposted job") for j in jobs)
+
+
+def build_html(label: str, jobs: list[dict], shown: list[dict], stamp: str, note: str = "") -> str:
     rows = []
     for j in shown:
         title = html.escape(str(pick(j, "title") or "?"))
@@ -81,7 +85,8 @@ def build_html(label: str, jobs: list[dict], shown: list[dict], stamp: str) -> s
         f'<h2 style="margin:0 0 4px 0;">{html.escape(label)} &mdash; {len(jobs)} jobs</h2>'
         f'<div style="color:#6b7280;font-size:13px;margin-bottom:14px;">'
         f'{stamp} &middot; {strong} strong (75+) &middot; {review} worth a review (55-74) '
-        f'&middot; full workbook attached</div>'
+        f'&middot; {reposts_dropped(jobs)} reposts dropped &middot; full workbook attached</div>'
+        f'{f"<div style=color:#b91c1c;font-size:13px;margin-bottom:14px;>{html.escape(note)}</div>" if note else ""}'
         f'<table style="border-collapse:collapse;width:100%;font-size:14px;">'
         f'<tr><th style="text-align:left;padding:6px 10px;border-bottom:2px solid #ddd;">Score</th>'
         f'<th style="text-align:left;padding:6px 10px;border-bottom:2px solid #ddd;">Role</th></tr>'
@@ -126,7 +131,8 @@ def main() -> int:
 
     mailer = core.Gmailer(address=address, app_password=app_pw, send=True)
     subject = f"{args.label}: {len(jobs)} jobs ({stamp})"
-    mailer.send(to, subject, build_html(args.label, jobs, ranked, stamp), [dated])
+    note = xlsx.with_name("repost_memory_note.txt")   # written by ci/repost_memory.py when the memory could not be loaded
+    mailer.send(to, subject, build_html(args.label, jobs, ranked, stamp, note.read_text() if note.exists() else ""), [dated])
     print(f"digest sent to {to}: {len(jobs)} jobs, {len(ranked)} listed, "
           f"attachment={dated.name}")
     return 0
