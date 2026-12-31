@@ -39,8 +39,16 @@ TRACKS = {
             "Supply Chain Engineer", "Supply Chain Planner", "Demand Planner",
             "Supply Planner", "Production Planner", "Materials Planner",
         ],
+        # Engineer, analyst and planner roles only. A search for "Process Engineer"
+        # also returns technicians, operators, supervisors and so on.
+        "keep_titles": ["engineer", "engr", " eng ", "analyst", "planner"],
         # No quality roles on this track, even when another search turns one up.
-        "block_titles": ["quality"],
+        # The rest catch titles that also say "engineering" or "analyst", such as
+        # "Engineering Technician" and "Process Engineering Specialist".
+        "block_titles": [
+            "quality", "technician", "technologist", "specialist", "coordinator",
+            "supervisor", "engineering tech ", "engineering tech,",
+        ],
     },
 }
 
@@ -198,6 +206,9 @@ def main() -> int:
     ]
     for t in BLOCK_TITLES + spec.get("block_titles", []):
         lines.append(f"    - {q(t)}")
+    if spec.get("keep_titles"):
+        lines.append("  keep_title_keywords:")
+        lines += [f"    - {q(t)}" for t in spec["keep_titles"]]
     lines += [
         "  max_years_required: 3",
         "  block_staffing_agencies: true",

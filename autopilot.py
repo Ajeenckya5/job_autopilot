@@ -342,6 +342,7 @@ def _collect_new_jobs(
                  ", ".join(f"{k}={v}" for k, v in sorted(source_mix.items())))
 
     blocklist = cfg.filters.get("block_title_keywords", []) or []
+    wanted_titles = cfg.filters.get("keep_title_keywords") or []
     min_match = int(cfg.behavior.get("min_resume_match_score", 35) or 0)
     max_years = core.configured_max_years(cfg.filters)
     auto_watch = cfg.behavior.get("auto_watch_companies", True)
@@ -372,6 +373,11 @@ def _collect_new_jobs(
         if core.title_is_blocked(j.get("title", ""), blocklist):
             blocked_count += 1
             _mark_skipped(f"title blocked by filter: {j.get('title', '')[:160]}")
+            continue
+
+        if core.title_is_off_track(j.get("title", ""), wanted_titles):
+            blocked_count += 1
+            _mark_skipped(f"title is not a role type you want: {j.get('title', '')[:160]}")
             continue
 
         # Skip Jobright-branded jobs that appear on LinkedIn — they are job-board

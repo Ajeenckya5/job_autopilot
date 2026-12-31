@@ -142,6 +142,9 @@ filters:
     - "ai operations specialist"
     - "operations specialist"
     - "remote software engineer"
+  # Optional: keep only titles with at least one of these words. Leave it out to
+  # keep every title that is not blocked above.
+  # keep_title_keywords: ["engineer", "analyst"]
   # Hard cap on required minimum experience. 3 means skip 4 years, 4+ years,
   # 5 years, etc. Jobs requiring 3 or fewer years are allowed.
   max_years_required: 3
