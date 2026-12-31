@@ -138,6 +138,16 @@ def title_is_blocked(title: str, blocklist: list[str]) -> bool:
     return any(kw.lower() in t for kw in (blocklist or []))
 
 
+def title_is_off_track(title: str, wanted: list[str]) -> bool:
+    """True if there is a list of wanted title words and the title has none of them.
+
+    An empty list turns the check off. Matching works like title_is_blocked.
+    """
+    if not title or not wanted:
+        return False
+    return not title_is_blocked(title, wanted)
+
+
 _TITLE_LEVEL_RE = re.compile(
     r'\b(senior|sr\.?|staff|principal|junior|jr\.?|lead|associate|'
     r'mid[\s\-]?level|entry[\s\-]?level|i{1,3}|iv|vi?)\b',
@@ -2970,6 +2980,10 @@ def apply_to_job(job: dict, cfg: Config, grok: Grok, mailer: Gmailer,
         db.mark(job_id, "skipped", note)
         return ApplyResult(job_id, "skipped",
                            note=note)
+    if title_is_off_track(title, cfg.filters.get("keep_title_keywords") or []):
+        note = f"title is not a role type you want: {title!r}"
+        db.mark(job_id, "skipped", note)
+        return ApplyResult(job_id, "skipped", note=note)
 
     # 0b. Location pre-filter on stored location field.
     if cfg.filters.get("block_non_us", True):
